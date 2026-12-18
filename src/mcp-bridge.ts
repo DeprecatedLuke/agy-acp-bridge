@@ -1,12 +1,13 @@
 /**
  * Loopback NDJSON MCP server for agy's official --ide-mcp-port bridge.
- * Tools are listed once per process as mcp_ide-tools_<name>. MCP progress does
- * not extend agy's 180s timeout; the host cancels and drains parked turns first.
+ * Tools are exposed as mcp_ide-tools_<name> and updated in place via
+ * notifications/tools/list_changed so model switches do not restart agy.
+ * MCP progress does not extend agy's 180s timeout; the host cancels and drains parked turns first.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { Socket, TCPSocketListener } from "bun";
 
-/** One fixed tool advertised over MCP tools/list. */
+/** One tool advertised over MCP tools/list. */
 export interface McpToolDefinition {
 	name: string;
 	description: string;
@@ -33,6 +34,7 @@ interface Connection {
 	buffer: string;
 	decoder: TextDecoder;
 	closed: boolean;
+	listed: boolean;
 	ended: PromiseWithResolvers<void>;
 	requests: Set<string | number>;
 }
@@ -43,17 +45,21 @@ const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 /** Result for any tool the host does not provide, including agy built-ins. */
 export const TOOL_UNAVAILABLE = "This tool is unavailable.";
 
-/** Fixed-tool TCP server scoped to one agy process; close also terminates connected sockets. */
+/** TCP MCP server scoped to one agy process; close also terminates connected sockets. */
 export class McpBridge {
 	readonly port: number;
 	readonly #server: TCPSocketListener<Connection>;
 	readonly #sockets = new Set<Socket<Connection>>();
+	readonly #listWaiters = new Set<(listed: boolean) => void>();
+	#tools: readonly McpToolDefinition[];
+	#byName: ReadonlyMap<string, McpToolDefinition>;
 	#closed = false;
 
 	/** Start listening immediately on an ephemeral IPv4 loopback port. */
 	constructor(tools: readonly McpToolDefinition[], onCall: McpCallHandler, onDisconnect?: () => void) {
-		const byName = new Map(tools.map(tool => [tool.name, tool]));
-		if (byName.size !== tools.length) throw new Error("Duplicate Antigravity CLI tool name");
+		const byName = indexTools(tools);
+		this.#tools = tools;
+		this.#byName = byName;
 		this.#server = Bun.listen<Connection>({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -63,6 +69,7 @@ export class McpBridge {
 						buffer: "",
 						decoder: new TextDecoder(),
 						closed: false,
+						listed: false,
 						ended: Promise.withResolvers<void>(),
 						requests: new Set(),
 					};
@@ -86,13 +93,14 @@ export class McpBridge {
 					) {
 						const line = socket.data.buffer.slice(0, newline).trim();
 						socket.data.buffer = socket.data.buffer.slice(newline + 1);
-						if (line) handleLine(socket, line, tools, byName, onCall);
+						if (line) handleLine(socket, line, this.#tools, this.#byName, onCall, () => this.#resolveListWaiters(true));
 					}
 				},
 				close: socket => {
 					socket.data.closed = true;
 					socket.data.ended.resolve();
 					const owned = this.#sockets.delete(socket);
+					this.#resolveListWaiters(false);
 					if (owned && !this.#closed) onDisconnect?.();
 				},
 				error: socket => {
@@ -103,10 +111,34 @@ export class McpBridge {
 		this.port = this.#server.port;
 	}
 
+	/** Replace the advertised tool set and notify agy to re-fetch tools/list. */
+	updateTools(tools: readonly McpToolDefinition[]): Promise<boolean> {
+		const byName = indexTools(tools);
+		this.#tools = tools;
+		this.#byName = byName;
+		if (this.#closed) return Promise.resolve(false);
+		const socket = this.#sockets.values().next().value;
+		if (!socket || socket.data.closed || !socket.data.listed) return Promise.resolve(true);
+		const result = Promise.withResolvers<boolean>();
+		const resolve = (listed: boolean) => {
+			this.#listWaiters.delete(resolve);
+			result.resolve(listed);
+		};
+		this.#listWaiters.add(resolve);
+		try {
+			socket.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n`);
+		} catch {
+			this.#resolveListWaiters(false);
+			socket.terminate();
+		}
+		return result.promise;
+	}
+
 	/** Idempotently stop listening, release waiting replies and terminate all connections. */
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#resolveListWaiters(false);
 		for (const socket of this.#sockets) {
 			socket.data.closed = true;
 			socket.data.ended.resolve();
@@ -115,6 +147,16 @@ export class McpBridge {
 		this.#sockets.clear();
 		this.#server.stop(true);
 	}
+
+	#resolveListWaiters(listed: boolean): void {
+		for (const resolve of [...this.#listWaiters]) resolve(listed);
+	}
+}
+
+function indexTools(tools: readonly McpToolDefinition[]): Map<string, McpToolDefinition> {
+	const byName = new Map(tools.map(tool => [tool.name, tool]));
+	if (byName.size !== tools.length) throw new Error("Duplicate Antigravity CLI tool name");
+	return byName;
 }
 
 function handleLine(
@@ -123,6 +165,7 @@ function handleLine(
 	tools: readonly McpToolDefinition[],
 	byName: ReadonlyMap<string, McpToolDefinition>,
 	onCall: McpCallHandler,
+	onToolsListed: () => void,
 ): void {
 	let request: unknown;
 	try {
@@ -147,7 +190,7 @@ function handleLine(
 			reply({
 				result: {
 					protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : PROTOCOL_VERSION,
-					capabilities: { tools: {} },
+					capabilities: { tools: { listChanged: true } },
 					serverInfo: { name: "tools", version: "1.0.0" },
 				},
 			});
@@ -157,6 +200,8 @@ function handleLine(
 			return;
 		case "tools/list":
 			reply({ result: { tools } });
+			socket.data.listed = true;
+			onToolsListed();
 			return;
 		case "tools/call": {
 			const name = typeof params.name === "string" ? params.name : undefined;

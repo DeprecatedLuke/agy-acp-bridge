@@ -8,10 +8,13 @@
  * any tool omp does not provide answers "This tool is unavailable.".
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { ANTIGRAVITY_CLI_BASE_URL, fetchAntigravityCliModels } from "./models";
 import { streamAntigravityCli } from "./provider";
 
 export default function agyAcpBridge(pi: ExtensionAPI): void {
 	pi.registerProvider("antigravity-cli", {
+		baseUrl: ANTIGRAVITY_CLI_BASE_URL,
 		stream: (model, context, options) => streamAntigravityCli(model as never, context, options),
+		fetchDynamicModels: apiKey => fetchAntigravityCliModels(apiKey),
 	});
 }

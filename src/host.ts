@@ -57,7 +57,7 @@ import {
 } from "./reconcile";
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 
-const AGENT_NAME = "t3code";
+export const AGENT_NAME = "t3code";
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -101,6 +101,8 @@ export type AgyConnection = Pick<
 export interface AgyTransport {
 	connection: AgyConnection;
 	exited: Promise<number>;
+	/** Push a new MCP tool list to the live process; returns false if a restart is required. */
+	updateTools?(tools: readonly McpToolDefinition[]): Promise<boolean>;
 	close(): void;
 }
 
@@ -152,6 +154,8 @@ interface Conversation {
 	agyModels?: string[];
 	effort?: string;
 	defaultEffort?: string;
+	/** `thought_level` values supported by the current model; empty when the model has no thought_level option. */
+	thoughtLevels?: string[];
 	requestedEffort?: string;
 }
 
@@ -302,11 +306,16 @@ export class AgyHost implements ProviderSessionState {
 				});
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (
-				this.#process?.toolsKey !== toolsKey ||
+				!this.#process ||
 				this.#process.cwd !== cwd ||
 				this.#process.credentialVersion !== options.credentialVersion
 			) {
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+			} else if (this.#process.toolsKey !== toolsKey) {
+				const updated = await this.#updateTools(tools, toolsKey, step);
+				if (!updated) {
+					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+				}
 			}
 			let loadId: string | undefined;
 			if (plan.kind === "resume") {
@@ -341,12 +350,7 @@ export class AgyHost implements ProviderSessionState {
 				const created = await this.#setup(this.#requireProcess().connection.newSession({ cwd, mcpServers: [] }));
 				conversationStorePath(this.#geminiDir, created.sessionId);
 				this.#ownedConversations.add(created.sessionId);
-				this.#conversation = {
-					id: created.sessionId,
-					loaded: true,
-					agyModels: modelValues(created.configOptions),
-					defaultEffort: thoughtLevel(created.configOptions),
-				};
+				this.#conversation = createConversation(created.sessionId, created.configOptions);
 				this.#contextTokens = 0;
 			}
 			await this.#setup(this.#configure(model, options.reasoning));
@@ -483,6 +487,7 @@ export class AgyHost implements ProviderSessionState {
 		const agy: AgyProcess = {
 			connection: transport.connection,
 			exited: transport.exited,
+			updateTools: transport.updateTools,
 			close: () => transport.close(),
 			token,
 			toolsKey,
@@ -513,6 +518,29 @@ export class AgyHost implements ProviderSessionState {
 				clientInfo: { name: "t3code", title: "T3 Code", version: "1" },
 			}),
 		);
+	}
+
+	async #updateTools(tools: McpToolDefinition[], toolsKey: string, step: ActiveStep): Promise<boolean> {
+		const agy = this.#process;
+		if (!agy?.updateTools) return false;
+		try {
+			const updated = await withTimeout(
+				Promise.race([agy.updateTools(tools), step.interrupted.promise]),
+				this.#options.announcementTimeoutMs,
+				"Antigravity CLI did not refresh tools/list",
+				this.#options.schedule,
+			);
+			if (!updated || this.#process !== agy) return false;
+			agy.toolsKey = toolsKey;
+			agy.tools = new Map(tools.map(tool => [tool.name, tool]));
+			return true;
+		} catch (error) {
+			if (step.controller.signal.aborted) throw error;
+			logger.debug("Antigravity CLI live tool refresh fell back to process restart", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
+		}
 	}
 
 	#stopProcess(): void {
@@ -556,12 +584,7 @@ export class AgyHost implements ProviderSessionState {
 			const loaded = await agy.connection.loadSession({ sessionId: id, cwd, mcpServers: [] });
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");
-			this.#conversation = {
-				id,
-				loaded: true,
-				agyModels: modelValues(loaded.configOptions),
-				defaultEffort: thoughtLevel(loaded.configOptions),
-			};
+			this.#conversation = createConversation(id, loaded.configOptions);
 			this.#contextTokens = 0;
 		} finally {
 			if (this.#loading === loading) this.#loading = undefined;
@@ -580,13 +603,14 @@ export class AgyHost implements ProviderSessionState {
 				value: agyModel,
 			});
 			conversation.agyModel = agyModel;
-			conversation.agyModels = modelValues(response.configOptions) ?? conversation.agyModels;
-			conversation.defaultEffort = thoughtLevel(response.configOptions) ?? conversation.defaultEffort;
-			conversation.effort = thoughtLevel(response.configOptions);
+			applyConfigOptions(conversation, response.configOptions);
 		}
 		conversation.model = model.id;
 		// An effort-suffixed model value already pins the thought level.
-		const desired = agyModel === model.id ? (effort ?? conversation.defaultEffort) : undefined;
+		const desired =
+			agyModel === model.id
+				? resolveThoughtLevel(effort, conversation.defaultEffort, conversation.thoughtLevels)
+				: undefined;
 		if (desired && conversation.effort !== desired) {
 			await connection.setSessionConfigOption({
 				sessionId: conversation.id,
@@ -971,7 +995,12 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				}),
 				ndJsonStream(input, child.stdout),
 			);
-			return { connection, exited: child.exited, close };
+			return {
+				connection,
+				exited: child.exited,
+				updateTools: nextTools => bridge.updateTools(nextTools),
+				close,
+			};
 		} catch (error) {
 			close();
 			throw error;
@@ -982,20 +1011,63 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	}
 }
 
-async function writeAgentDefinition(geminiDir: string): Promise<void> {
+export async function writeAgentDefinition(geminiDir: string): Promise<void> {
 	const file = Bun.file(path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`));
 	if ((await file.exists()) && (await file.text()) === agentDefinition) return;
 	await Bun.write(file, agentDefinition);
 }
 
-function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
-	const option = options?.find(candidate => candidate.id === "thought_level");
-	return option?.type === "select" ? option.currentValue : undefined;
+const EFFORT_LADDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function createConversation(id: string, options: SessionConfigOption[] | null | undefined): Conversation {
+	const conversation: Conversation = { id, loaded: true };
+	applyConfigOptions(conversation, options, true);
+	return conversation;
 }
 
-function modelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {
-	const option = options?.find(candidate => candidate.id === "model");
-	return option?.type === "select" ? option.options.map(choice => choice.value) : undefined;
+function applyConfigOptions(
+	conversation: Conversation,
+	options: SessionConfigOption[] | null | undefined,
+	setCurrentModel = false,
+): void {
+	if (!options) return;
+	const modelOption = options.find(candidate => candidate.id === "model");
+	if (modelOption?.type === "select") {
+		conversation.agyModels = modelOption.options.map(choice => choice.value);
+		if (setCurrentModel && modelOption.currentValue) conversation.agyModel = modelOption.currentValue;
+	}
+	const thoughtOption = options.find(candidate => candidate.id === "thought_level");
+	if (thoughtOption?.type === "select") {
+		conversation.defaultEffort = thoughtOption.currentValue;
+		conversation.effort = thoughtOption.currentValue;
+		conversation.thoughtLevels = thoughtOption.options.map(choice => choice.value);
+	} else {
+		conversation.defaultEffort = undefined;
+		conversation.effort = undefined;
+		conversation.thoughtLevels = [];
+	}
+}
+
+function resolveThoughtLevel(
+	requested: string | undefined,
+	defaultEffort: string | undefined,
+	supported: readonly string[] | undefined,
+): string | undefined {
+	if (supported === undefined) return requested ?? defaultEffort;
+	if (supported.length === 0) return undefined;
+	if (requested) {
+		if (supported.includes(requested)) return requested;
+		const index = EFFORT_LADDER.indexOf(requested as (typeof EFFORT_LADDER)[number]);
+		if (index >= 0) {
+			for (let offset = 1; offset < EFFORT_LADDER.length; offset++) {
+				const lower = EFFORT_LADDER[index - offset];
+				if (lower && supported.includes(lower)) return lower;
+				const higher = EFFORT_LADDER[index + offset];
+				if (higher && supported.includes(higher)) return higher;
+			}
+		}
+	}
+	return defaultEffort && supported.includes(defaultEffort) ? defaultEffort : undefined;
 }
 
 /**
